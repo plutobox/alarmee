@@ -4,8 +4,18 @@
 <dict>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<key>NSAlarmKitUsageDescription</key>
+	<string>Your wake-up alarm rings even in silent mode, and keeps ringing until you get up and walk.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Your location is used only while the alarm is ringing, to check you've walked far enough to turn it off.</string>
+	<key>NSLocationTemporaryUsageDescriptionDictionary</key>
+	<dict>
+		<key>WalkToDismiss</key>
+		<string>Precise location is needed to measure how far you've walked from bed.</string>
+	</dict>
 	<key>UIBackgroundModes</key>
 	<array>
+		<string>location</string>
 		<string>remote-notification</string>
 	</array>
 </dict>
