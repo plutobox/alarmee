@@ -3,6 +3,7 @@
 //  iosApp
 //
 
+import MapKit
 import SwiftUI
 import UIKit
 
@@ -47,7 +48,7 @@ struct WalkAlarmSetupView: View {
                 } header: {
                     Text("To turn it off")
                 } footer: {
-                    Text("There's no snooze. When the alarm rings, tap Start walking and carry your phone at least this far from where you started (straight line, measured by GPS). Tapping Stop only silences it for \(Int(WalkAlarmController.ringAgainDelay)) seconds.")
+                    Text("There's no snooze. When the alarm rings, tap Start walking and walk at least this far with your phone (measured by GPS along the path you walk). Tapping Stop only silences it for \(Int(WalkAlarmController.ringAgainDelay)) seconds.")
                 }
 
                 Section {
@@ -129,52 +130,63 @@ struct WalkView: View {
     @ObservedObject var controller: WalkAlarmController
     @StateObject private var tracker = WalkTracker()
     @State private var lastExtendedAtMeters: Double = 0
+    @State private var cameraPosition: MapCameraPosition = .userLocation(fallback: .automatic)
 
     private var required: Double { controller.requiredMeters }
 
     var body: some View {
-        VStack(spacing: 24) {
-            Spacer()
-
-            Image(systemName: "figure.walk")
-                .font(.system(size: 80))
-                .foregroundStyle(.orange)
-
-            Text("Get up and walk")
-                .font(.largeTitle.bold())
-
-            ProgressView(value: min(tracker.metersWalked / required, 1))
-                .tint(.orange)
-                .scaleEffect(x: 1, y: 3)
-                .padding(.horizontal, 32)
-
-            Text("\(Int(tracker.metersWalked)) of \(Int(required)) m")
-                .font(.title.monospacedDigit().bold())
-
-            Text(statusMessage)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-
-            if tracker.status == .denied {
-                Button("Open Settings") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
+        VStack(spacing: 0) {
+            Map(position: $cameraPosition) {
+                UserAnnotation()
+                if tracker.path.count >= 2 {
+                    MapPolyline(coordinates: tracker.path)
+                        .stroke(.orange, lineWidth: 6)
+                }
+                if let start = tracker.path.first {
+                    Annotation("Start", coordinate: start) {
+                        Image(systemName: "bed.double.fill")
+                            .padding(6)
+                            .background(.orange, in: Circle())
+                            .foregroundStyle(.white)
                     }
                 }
-                .buttonStyle(.borderedProminent)
             }
+            .mapControls { MapCompass() }
+            .overlay(alignment: .topTrailing) { signalBadge.padding(12) }
+            .frame(maxHeight: .infinity)
 
-            Spacer()
+            VStack(spacing: 16) {
+                Text("Get up and walk")
+                    .font(.largeTitle.bold())
 
-            Text("If you stop before you're done, the alarm rings again.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal)
+                ProgressView(value: min(tracker.metersWalked / required, 1))
+                    .tint(.orange)
+                    .scaleEffect(x: 1, y: 3)
+
+                Text("\(Int(tracker.metersWalked)) of \(Int(required)) m")
+                    .font(.title.monospacedDigit().bold())
+
+                Text(statusMessage)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+
+                if tracker.status == .denied {
+                    Button("Open Settings") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+                Text("If you stop before you're done, the alarm rings again.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(24)
         }
-        .padding()
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true // Keep the screen on while walking.
             lastExtendedAtMeters = 0
@@ -198,6 +210,18 @@ struct WalkView: View {
         }
     }
 
+    /// GPS signal strength, like a cell-signal indicator.
+    private var signalBadge: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "cellularbars", variableValue: Double(tracker.signalLevel) / 6)
+            Text(tracker.currentAccuracy.map { "GPS ±\(Int($0)) m" } ?? "GPS ±···")
+                .font(.caption.monospacedDigit())
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+    }
+
     private var statusMessage: String {
         switch tracker.status {
         case .idle, .needsPermission:
@@ -207,15 +231,12 @@ struct WalkView: View {
         case .reducedAccuracy:
             return "Precise location is off. Allow precise location so the walk can be measured."
         case .searching:
-            if let accuracy = tracker.currentAccuracy {
-                return "Waiting for a precise GPS fix (±\(Int(accuracy)) m right now). Move toward a window or outside."
-            }
-            return "Getting your location…"
+            return "Waiting for a precise GPS fix. Move toward a window or outside."
         case .walking:
             if let accuracy = tracker.currentAccuracy, accuracy > WalkTracker.maxAcceptedAccuracy {
-                return "GPS signal is weak (±\(Int(accuracy)) m). Keep moving toward a window or outside."
+                return "GPS signal is weak. Keep moving toward a window or outside."
             }
-            return "Keep going. Distance is measured in a straight line from where you started."
+            return "Keep going. Small movements and GPS drift don't count."
         case .done:
             return "Done!"
         }

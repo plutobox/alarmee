@@ -9,8 +9,8 @@
 //    on the lock screen. There is no snooze button.
 //  - AlarmKit always shows a Stop button. Pressing it does NOT turn the alarm off: the
 //    stop intent immediately schedules the alarm to ring again a few seconds later.
-//  - The only way to end it is to walk `requiredMeters` (straight-line GPS distance from
-//    where you started). Then every pending re-ring is cancelled and the app shows
+//  - The only way to end it is to walk `requiredMeters` (GPS track distance, see
+//    WalkTracker). Then every pending re-ring is cancelled and the app shows
 //    "Do not get back into bed. :)".
 //  - While you're walking, a backup alarm is kept armed a few minutes out, so stopping
 //    or going back to bed makes it ring again.
