@@ -14,7 +14,11 @@ struct WalkAlarmRootView: View {
     var body: some View {
         Group {
             if controller.walkPending {
-                WalkView(controller: controller)
+                if controller.requiresScan {
+                    ScanView(controller: controller)
+                } else {
+                    WalkView(controller: controller)
+                }
             } else if controller.showWakeUpMessage {
                 WakeUpDoneView(controller: controller)
             } else {
@@ -59,8 +63,18 @@ struct WalkAlarmSetupView: View {
                     }
                 } footer: {
                     if !controller.alarms.isEmpty {
-                        Text("There's no snooze. When an alarm rings, tap Start walking and walk the distance with your phone. It stays quiet while you keep moving and rings again when you stop. Stop only silences it for \(Int(WalkAlarmController.ringAgainDelay)) seconds. It keeps ringing until you've walked.")
+                        Text("There's no snooze. When an alarm rings, either walk the distance with your phone or scan your QR code, depending on the alarm. It stays quiet while you keep moving and rings again when you stop. Stop only silences it for \(Int(WalkAlarmController.ringAgainDelay)) seconds. It keeps ringing until you've done it.")
                     }
+                }
+
+                Section {
+                    NavigationLink {
+                        ScanCodeView(controller: controller)
+                    } label: {
+                        Label("Your QR code", systemImage: "qrcode")
+                    }
+                } footer: {
+                    Text("For alarms set to Scan QR code. Print it and put it somewhere away from bed.")
                 }
 
                 Section {
@@ -139,7 +153,7 @@ struct AlarmRow: View {
     }
 
     private var subtitle: String {
-        let parts = [alarm.label.isEmpty ? nil : alarm.label, alarm.repeatText, "walk \(Int(alarm.requiredMeters)) m"]
+        let parts = [alarm.label.isEmpty ? nil : alarm.label, alarm.repeatText, alarm.turnOffText]
         return parts.compactMap { $0 }.joined(separator: " · ")
     }
 }
@@ -182,9 +196,26 @@ struct AlarmEditorView: View {
                     Text(alarm.weekdays.isEmpty ? "Rings once, at the next \(alarm.timeText)." : "Rings \(alarm.repeatText.lowercased()).")
                 }
 
-                Section("To turn it off") {
-                    Stepper(value: $alarm.requiredMeters, in: 20...500, step: 10) {
-                        Text("Walk \(Int(alarm.requiredMeters)) m")
+                Section {
+                    Picker("Turn off by", selection: $alarm.dismissMethod) {
+                        Text("Walking").tag(DismissMethod.walk)
+                        Text("Scan QR code").tag(DismissMethod.scan)
+                    }
+                    .pickerStyle(.segmented)
+
+                    if alarm.dismissMethod == .walk {
+                        Stepper(value: $alarm.requiredMeters, in: 20...500, step: 10) {
+                            Text("Walk \(Int(alarm.requiredMeters)) m")
+                        }
+                    }
+                } header: {
+                    Text("To turn it off")
+                } footer: {
+                    switch alarm.dismissMethod {
+                    case .walk:
+                        Text("Walk this far with your phone, measured by GPS along the path you walk.")
+                    case .scan:
+                        Text("Scan the app's QR code. Print it from Your QR code on the alarm list and put it somewhere away from bed.")
                     }
                 }
 
@@ -301,7 +332,7 @@ struct WalkView: View {
             .frame(maxHeight: .infinity)
 
             VStack(spacing: 16) {
-                ringerBanner
+                RingerBanner(state: ringer.state, noProgressText: "No distance gained. Keep walking!")
 
                 ProgressView(value: min(tracker.metersWalked / required, 1))
                     .tint(.orange)
@@ -324,7 +355,7 @@ struct WalkView: View {
                     .buttonStyle(.borderedProminent)
                 }
 
-                Text("The alarm goes quiet while you're moving. It rings again if you stop, or if you haven't gained any distance for \(Int(WalkAlarmRinger.progressGrace)) seconds.")
+                Text("The alarm goes quiet while you're moving. It rings again if you stop, or if you haven't gained any distance for \(Int(WalkAlarmRinger.walkProgressGrace)) seconds.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -360,31 +391,6 @@ struct WalkView: View {
                 controller.completeWalk()
             }
         }
-    }
-
-    /// Shows why the alarm is ringing, or that it's quiet because you're moving.
-    private var ringerBanner: some View {
-        let icon: String
-        let text: String
-        let color: Color
-        switch ringer.state {
-        case .ringingNoProgress:
-            (icon, text, color) = ("bell.and.waves.left.and.right.fill", "No distance gained. Keep walking!", .red)
-        case .ringingStill:
-            (icon, text, color) = ("bell.and.waves.left.and.right.fill", "Get up and walk", .red)
-        case .quiet:
-            (icon, text, color) = ("figure.walk", "Quiet while you walk", .green)
-        case .stopped:
-            (icon, text, color) = ("figure.walk", "Get up and walk", .orange)
-        }
-        return Label(text, systemImage: icon)
-            .font(.title2.bold())
-            .foregroundStyle(.white)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity)
-            .background(color, in: RoundedRectangle(cornerRadius: 14))
-            .animation(.easeInOut, value: ringer.state)
     }
 
     /// GPS signal strength, like a cell-signal indicator.

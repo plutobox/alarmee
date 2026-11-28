@@ -6,6 +6,8 @@
 	<true/>
 	<key>NSAlarmKitUsageDescription</key>
 	<string>Your wake-up alarm rings even in silent mode, and keeps ringing until you get up and walk.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>The camera is used only while an alarm is ringing, to scan your QR code and turn the alarm off.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Your location is used only while the alarm is ringing, to check you've walked far enough to turn it off.</string>
 	<key>NSLocationTemporaryUsageDescriptionDictionary</key>

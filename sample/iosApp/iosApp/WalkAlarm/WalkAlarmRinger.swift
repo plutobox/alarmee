@@ -5,8 +5,9 @@
 //  Rings inside the app while the walk screen is open:
 //  - quiet while the phone feels you moving (accelerometer),
 //  - rings again once you've been still for `stillGrace` seconds,
-//  - rings again, even while you're moving, if the walk hasn't gained distance for
-//    `progressGrace` seconds (e.g. shaking the phone in bed, or pacing on the spot).
+//  - rings again, even while you're moving, if there's been no progress for a while:
+//    walking: no distance gained for `walkProgressGrace` seconds (e.g. shaking the phone
+//    in bed, or pacing on the spot); scanning: no scan within `scanGrace` seconds.
 //
 //  The sound plays through silent mode and keeps going with the screen locked
 //  (the "audio" background mode). While ringing, it turns the volume all the way up
@@ -26,7 +27,7 @@ final class WalkAlarmRinger: ObservableObject {
     enum State: Equatable {
         /// Ringing because the phone has been still.
         case ringingStill
-        /// Ringing because the walk hasn't gained distance recently.
+        /// Ringing because the walk hasn't gained distance recently (or no scan in time).
         case ringingNoProgress
         /// Quiet: you're moving and making progress.
         case quiet
@@ -35,8 +36,10 @@ final class WalkAlarmRinger: ObservableObject {
 
     /// Quiet for this many seconds after the last movement.
     static let stillGrace: TimeInterval = 8
-    /// Rings again if the walk hasn't gained distance for this many seconds.
-    static let progressGrace: TimeInterval = 90
+    /// Walking: rings again if no distance was gained for this many seconds.
+    static let walkProgressGrace: TimeInterval = 90
+    /// Scanning: rings nonstop if the code isn't scanned within this many seconds.
+    static let scanGrace: TimeInterval = 120
     /// Acceleration (in g, gravity removed) that counts as "the phone is moving".
     static let movementThreshold: Double = 0.08
 
@@ -53,8 +56,12 @@ final class WalkAlarmRinger: ObservableObject {
     private var lastMovedAt = Date.distantPast
     private var lastProgressAt = Date()
     private var vibrationTick = 0
+    private var progressGrace = WalkAlarmRinger.walkProgressGrace
 
-    func start() {
+    /// - Parameter progressGrace: how long without progress (see `noteProgress()`) before it rings
+    ///   even while you're moving.
+    func start(progressGrace: TimeInterval = WalkAlarmRinger.walkProgressGrace) {
+        self.progressGrace = progressGrace
         lastMovedAt = .distantPast
         lastProgressAt = Date()
         setUpAudio()
@@ -87,7 +94,7 @@ final class WalkAlarmRinger: ObservableObject {
     private func update() {
         let now = Date()
         let newState: State
-        if now.timeIntervalSince(lastProgressAt) > Self.progressGrace {
+        if now.timeIntervalSince(lastProgressAt) > progressGrace {
             newState = .ringingNoProgress
         } else if now.timeIntervalSince(lastMovedAt) > Self.stillGrace {
             newState = .ringingStill

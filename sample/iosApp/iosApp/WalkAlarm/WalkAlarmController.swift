@@ -15,8 +15,9 @@
 //    Each time an alarm rings or Stop is pressed, the net is moved forward again.
 //  - While the walk screen is open, the app rings by itself whenever you stop moving
 //    (WalkAlarmRinger), and keeps a backup alarm a few minutes out.
-//  - The only thing that ends all of it is walking the distance (WalkTracker). Then every
-//    re-ring is cancelled and the app shows "Good Morning :)".
+//  - The only thing that ends all of it is doing what the alarm asks: walking the distance
+//    (WalkTracker), or scanning the app's QR code (ScanView). Then every re-ring is
+//    cancelled and the app shows "Good Morning :)".
 //
 
 import ActivityKit
@@ -26,6 +27,29 @@ import SwiftUI
 import UIKit
 
 struct WalkAlarmMetadata: AlarmMetadata {}
+
+/// How an alarm is turned off.
+enum DismissMethod: String, Codable, CaseIterable, Identifiable {
+    /// Walk a GPS distance.
+    case walk
+    /// Scan the app's QR code, kept somewhere away from bed (e.g. on the fridge).
+    case scan
+
+    var id: String { rawValue }
+}
+
+/// What a ringing alarm requires before it stops.
+struct TurnOffRule: Equatable {
+    var method: DismissMethod
+    var meters: Double
+
+    var alarmTitle: String {
+        switch method {
+        case .walk: return "Walk \(Int(meters)) m to turn this off"
+        case .scan: return "Scan your QR code to turn this off"
+        }
+    }
+}
 
 // MARK: - Model
 
@@ -40,6 +64,22 @@ struct WalkAlarm: Codable, Equatable, Identifiable {
     var isEnabled = true
     /// The AlarmKit alarm currently scheduled for this alarm, if any.
     var alarmKitID: UUID?
+    /// Stored as optional so alarms saved before this field existed still load (as `.walk`).
+    var turnOffBy: DismissMethod?
+
+    var dismissMethod: DismissMethod {
+        get { turnOffBy ?? .walk }
+        set { turnOffBy = newValue }
+    }
+
+    var turnOffRule: TurnOffRule { TurnOffRule(method: dismissMethod, meters: requiredMeters) }
+
+    var turnOffText: String {
+        switch dismissMethod {
+        case .walk: return "walk \(Int(requiredMeters)) m"
+        case .scan: return "scan QR code"
+        }
+    }
 
     static let everyDay: Set<Int> = Set(1...7)
     static let weekdaysOnly: Set<Int> = Set(2...6)
@@ -122,6 +162,18 @@ final class WalkAlarmController: ObservableObject {
         didSet { Self.defaults.set(requiredMeters, forKey: Keys.requiredMeters) }
     }
 
+    /// True if the pending alarm is turned off by scanning the QR code instead of walking.
+    @Published private(set) var requiresScan: Bool {
+        didSet { Self.defaults.set(requiresScan, forKey: Keys.requiresScan) }
+    }
+
+    var pendingRule: TurnOffRule { TurnOffRule(method: requiresScan ? .scan : .walk, meters: requiredMeters) }
+
+    /// The text inside the app's QR code. Only this exact code turns a scan alarm off.
+    @Published private(set) var scanCode: String {
+        didSet { Self.defaults.set(scanCode, forKey: Keys.scanCode) }
+    }
+
     @Published var showWakeUpMessage = false
     @Published var errorMessage: String?
 
@@ -131,6 +183,10 @@ final class WalkAlarmController: ObservableObject {
     private let manager = AlarmManager.shared
     private var book: Bookkeeping {
         didSet { Self.save(book, key: Keys.bookkeeping) }
+    }
+    /// AlarmKit alarms that are turned off by scanning (all others: by walking).
+    private var scanAlarmIDs: Set<UUID> {
+        didSet { Self.save(scanAlarmIDs, key: Keys.scanAlarmIDs) }
     }
     /// Stops and "alerting" updates caused by our own cancel/stop calls are ignored until then.
     private var ignoreOwnChangesUntil: Date?
@@ -145,6 +201,10 @@ final class WalkAlarmController: ObservableObject {
         let storedMeters = Self.defaults.double(forKey: Keys.requiredMeters)
         requiredMeters = storedMeters > 0 ? storedMeters : Self.defaultMeters
         book = Self.load(Bookkeeping.self, key: Keys.bookkeeping) ?? Bookkeeping()
+        requiresScan = Self.defaults.bool(forKey: Keys.requiresScan)
+        scanAlarmIDs = Self.load(Set<UUID>.self, key: Keys.scanAlarmIDs) ?? []
+        scanCode = Self.defaults.string(forKey: Keys.scanCode) ?? Self.newScanCode()
+        Self.defaults.set(scanCode, forKey: Keys.scanCode)
 
         migrateSingleAlarmIfNeeded()
 
@@ -167,14 +227,14 @@ final class WalkAlarmController: ObservableObject {
 
         if let old = alarm.alarmKitID {
             cancelQuietly(old)
-            book.meters[old] = nil
+            forget(old)
             alarm.alarmKitID = nil
         }
 
         if alarm.isEnabled {
             let id = UUID()
             do {
-                try await schedule(id: id, schedule: mainSchedule(for: alarm), meters: alarm.requiredMeters)
+                try await schedule(id: id, schedule: mainSchedule(for: alarm), rule: alarm.turnOffRule)
                 alarm.alarmKitID = id
             } catch {
                 alarm.isEnabled = false
@@ -201,7 +261,7 @@ final class WalkAlarmController: ObservableObject {
     func delete(_ alarm: WalkAlarm) async {
         if let old = alarm.alarmKitID {
             cancelQuietly(old)
-            book.meters[old] = nil
+            forget(old)
         }
         alarms.removeAll { $0.id == alarm.id }
         await updateSafetyNetForNextAlarm()
@@ -210,13 +270,32 @@ final class WalkAlarmController: ObservableObject {
     func scheduleTestAlarm() async {
         errorMessage = nil
         guard await ensureAuthorized() else { return }
-        let meters = alarms.first(where: \.isEnabled)?.requiredMeters ?? Self.defaultMeters
+        let rule = alarms.first(where: \.isEnabled)?.turnOffRule ?? TurnOffRule(method: .walk, meters: Self.defaultMeters)
         let ringAt = Date().addingTimeInterval(10)
-        if let id = await scheduleOneShot(at: ringAt, meters: meters) {
+        if let id = await scheduleOneShot(at: ringAt, rule: rule) {
             book.nagIDs.insert(id)
             // The test gets the full safety net too, so it never stops either.
-            await serializedNet { await self.rebuildSafetyNet(from: ringAt, meters: meters) }
+            await serializedNet { await self.rebuildSafetyNet(from: ringAt, rule: rule) }
         }
+    }
+
+    // MARK: - QR code
+
+    /// Called by the scanner with every code it reads. Returns true if it was the right one.
+    @discardableResult
+    func codeScanned(_ code: String) -> Bool {
+        guard walkPending, code == scanCode else { return false }
+        completeWalk()
+        return true
+    }
+
+    /// Makes a new code. The old printed code stops working.
+    func makeNewScanCode() {
+        scanCode = Self.newScanCode()
+    }
+
+    private static func newScanCode() -> String {
+        "walkalarm:" + UUID().uuidString
     }
 
     func refresh() {
@@ -232,8 +311,8 @@ final class WalkAlarmController: ObservableObject {
     /// The Stop button on the ringing alarm. It never ends the alarm: it rings again shortly.
     func alarmStopped(alarmID: String) async {
         guard !isIgnoringOwnChanges else { return } // Caused by our own cancel/stop.
-        markWalkPending(meters: meters(forAlarmID: alarmID))
-        if let id = await scheduleOneShot(at: Date().addingTimeInterval(Self.ringAgainDelay), meters: requiredMeters) {
+        markWalkPending(rule: rule(forAlarmID: alarmID))
+        if let id = await scheduleOneShot(at: Date().addingTimeInterval(Self.ringAgainDelay), rule: pendingRule) {
             book.nagIDs.insert(id)
         }
         await serializedNet { await self.moveSafetyNetForwardWhilePending() }
@@ -241,7 +320,7 @@ final class WalkAlarmController: ObservableObject {
 
     /// The "Start walking" button on the ringing alarm. Opens the app on the walk screen.
     func startWalkingPressed(alarmID: String) async {
-        markWalkPending(meters: meters(forAlarmID: alarmID))
+        markWalkPending(rule: rule(forAlarmID: alarmID))
         await walkScreenOpened()
     }
 
@@ -252,7 +331,7 @@ final class WalkAlarmController: ObservableObject {
     func walkScreenOpened() async {
         for id in book.nagIDs {
             cancelQuietly(id)
-            book.meters[id] = nil
+            forget(id)
         }
         book.nagIDs = []
         book.backupID = nil
@@ -279,7 +358,7 @@ final class WalkAlarmController: ObservableObject {
                     if alarm.state == .alerting { try? manager.stop(id: alarm.id) }
                 } else {
                     try? manager.cancel(id: alarm.id)
-                    book.meters[alarm.id] = nil
+                    forget(alarm.id)
                 }
             }
             disableFinishedOneOffAlarms(current)
@@ -288,6 +367,7 @@ final class WalkAlarmController: ObservableObject {
         book.backupID = nil
         book.netIDs = []
         book.netStart = nil
+        requiresScan = false
         showWakeUpMessage = true
 
         Task { await updateSafetyNetForNextAlarm() }
@@ -316,7 +396,7 @@ final class WalkAlarmController: ObservableObject {
             }
             let (alarm, ringsAt) = upcoming
             if self.book.netStart == ringsAt, !self.book.netIDs.isEmpty { return } // Already in place.
-            await self.rebuildSafetyNet(from: ringsAt, meters: alarm.requiredMeters)
+            await self.rebuildSafetyNet(from: ringsAt, rule: alarm.turnOffRule)
         }
     }
 
@@ -327,14 +407,14 @@ final class WalkAlarmController: ObservableObject {
         if let start = book.netStart, start <= now, now.timeIntervalSince(start) < Self.safetyNetRefreshInterval, !book.netIDs.isEmpty {
             return // Recent enough.
         }
-        await rebuildSafetyNet(from: now, meters: requiredMeters)
+        await rebuildSafetyNet(from: now, rule: pendingRule)
     }
 
-    private func rebuildSafetyNet(from start: Date, meters: Double) async {
+    private func rebuildSafetyNet(from start: Date, rule: TurnOffRule) async {
         cancelSafetyNet()
         book.netStart = start
         for offset in Self.safetyNetOffsets {
-            guard let id = await scheduleOneShot(at: start.addingTimeInterval(offset), meters: meters, reportErrors: false) else {
+            guard let id = await scheduleOneShot(at: start.addingTimeInterval(offset), rule: rule, reportErrors: false) else {
                 break // E.g. a system limit on alarms: keep what we have.
             }
             book.netIDs.insert(id)
@@ -344,7 +424,7 @@ final class WalkAlarmController: ObservableObject {
     private func cancelSafetyNet() {
         for id in book.netIDs {
             cancelQuietly(id)
-            book.meters[id] = nil
+            forget(id)
         }
         book.netIDs = []
         book.netStart = nil
@@ -362,14 +442,36 @@ final class WalkAlarmController: ObservableObject {
 
     // MARK: - Private
 
-    private func markWalkPending(meters: Double) {
-        requiredMeters = walkPending ? max(requiredMeters, meters) : meters
+    /// If several alarms are pending at once, the strictest wins: scanning beats walking,
+    /// and the longest distance counts.
+    private func markWalkPending(rule: TurnOffRule) {
+        if walkPending {
+            requiredMeters = max(requiredMeters, rule.meters)
+            requiresScan = requiresScan || rule.method == .scan
+        } else {
+            requiredMeters = rule.meters
+            requiresScan = rule.method == .scan
+        }
         walkPending = true
         showWakeUpMessage = false
     }
 
-    private func meters(forAlarmID alarmID: String) -> Double {
-        UUID(uuidString: alarmID).flatMap { book.meters[$0] } ?? (walkPending ? requiredMeters : Self.defaultMeters)
+    private func rule(forAlarmID alarmID: String) -> TurnOffRule {
+        guard let id = UUID(uuidString: alarmID), let meters = book.meters[id] else {
+            return walkPending ? pendingRule : TurnOffRule(method: .walk, meters: Self.defaultMeters)
+        }
+        return TurnOffRule(method: scanAlarmIDs.contains(id) ? .scan : .walk, meters: meters)
+    }
+
+    private func rule(forAlarmKitID id: UUID) -> TurnOffRule? {
+        guard let meters = book.meters[id] else { return nil }
+        return TurnOffRule(method: scanAlarmIDs.contains(id) ? .scan : .walk, meters: meters)
+    }
+
+    /// Drops what we recorded about an AlarmKit alarm that no longer exists.
+    private func forget(_ id: UUID) {
+        book.meters[id] = nil
+        scanAlarmIDs.remove(id)
     }
 
     private func armBackupAlarm() async {
@@ -380,10 +482,10 @@ final class WalkAlarmController: ObservableObject {
         if let old = book.backupID {
             cancelQuietly(old)
             book.nagIDs.remove(old)
-            book.meters[old] = nil
+            forget(old)
             book.backupID = nil
         }
-        guard let id = await scheduleOneShot(at: Date().addingTimeInterval(Self.backupDelay), meters: requiredMeters) else { return }
+        guard let id = await scheduleOneShot(at: Date().addingTimeInterval(Self.backupDelay), rule: pendingRule) else { return }
 
         if walkPending {
             book.backupID = id
@@ -393,15 +495,18 @@ final class WalkAlarmController: ObservableObject {
         }
     }
 
-    private func schedule(id: UUID, schedule: Alarm.Schedule, meters: Double) async throws {
-        _ = try await manager.schedule(id: id, configuration: configuration(alarmID: id, schedule: schedule, meters: meters))
-        book.meters[id] = meters
+    private func schedule(id: UUID, schedule: Alarm.Schedule, rule: TurnOffRule) async throws {
+        _ = try await manager.schedule(id: id, configuration: configuration(alarmID: id, schedule: schedule, rule: rule))
+        book.meters[id] = rule.meters
+        if rule.method == .scan {
+            scanAlarmIDs.insert(id)
+        }
     }
 
-    private func scheduleOneShot(at date: Date, meters: Double, reportErrors: Bool = true) async -> UUID? {
+    private func scheduleOneShot(at date: Date, rule: TurnOffRule, reportErrors: Bool = true) async -> UUID? {
         let id = UUID()
         do {
-            try await schedule(id: id, schedule: .fixed(date), meters: meters)
+            try await schedule(id: id, schedule: .fixed(date), rule: rule)
             return id
         } catch {
             if reportErrors {
@@ -440,7 +545,11 @@ final class WalkAlarmController: ObservableObject {
         let alerting = alarmKitAlarms.filter { $0.state == .alerting }
         guard !alerting.isEmpty else { return }
 
-        markWalkPending(meters: alerting.compactMap { book.meters[$0.id] }.max() ?? requiredMeters)
+        let rules = alerting.compactMap { rule(forAlarmKitID: $0.id) }
+        markWalkPending(rule: TurnOffRule(
+            method: rules.contains { $0.method == .scan } ? .scan : .walk,
+            meters: rules.map(\.meters).max() ?? requiredMeters
+        ))
 
         // On the open walk screen the app rings by itself (quiet only while you move),
         // so the system alarm doesn't need to cover the screen.
@@ -461,7 +570,7 @@ final class WalkAlarmController: ObservableObject {
             if let id = alarms[index].alarmKitID, !liveIDs.contains(id) {
                 alarms[index].isEnabled = false
                 alarms[index].alarmKitID = nil
-                book.meters[id] = nil
+                forget(id)
             }
         }
     }
@@ -505,12 +614,14 @@ final class WalkAlarmController: ObservableObject {
         }
     }
 
-    private func configuration(alarmID: UUID, schedule: Alarm.Schedule, meters: Double) -> AlarmManager.AlarmConfiguration<WalkAlarmMetadata> {
+    private func configuration(alarmID: UUID, schedule: Alarm.Schedule, rule: TurnOffRule) -> AlarmManager.AlarmConfiguration<WalkAlarmMetadata> {
         // No snooze: the secondary button opens the walk screen instead of a repeat countdown.
         let alert = AlarmPresentation.Alert(
-            title: LocalizedStringResource(stringLiteral: "Walk \(Int(meters)) m to turn this off"),
+            title: LocalizedStringResource(stringLiteral: rule.alarmTitle),
             stopButton: AlarmButton(text: "Stop", textColor: .white, systemImageName: "stop.circle"),
-            secondaryButton: AlarmButton(text: "Start walking", textColor: .white, systemImageName: "figure.walk"),
+            secondaryButton: rule.method == .scan
+                ? AlarmButton(text: "Scan code", textColor: .white, systemImageName: "qrcode.viewfinder")
+                : AlarmButton(text: "Start walking", textColor: .white, systemImageName: "figure.walk"),
             secondaryButtonBehavior: .custom
         )
         let attributes = AlarmAttributes<WalkAlarmMetadata>(
@@ -535,6 +646,9 @@ final class WalkAlarmController: ObservableObject {
         static let walkPending = "walkAlarm.walkPending"
         static let requiredMeters = "walkAlarm.requiredMeters"
         static let bookkeeping = "walkAlarm.bookkeeping"
+        static let requiresScan = "walkAlarm.requiresScan"
+        static let scanAlarmIDs = "walkAlarm.scanAlarmIDs"
+        static let scanCode = "walkAlarm.scanCode"
         // From the single-alarm version.
         static let legacyScheduled = "walkAlarm.scheduled"
     }

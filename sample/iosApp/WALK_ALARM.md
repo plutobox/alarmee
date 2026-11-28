@@ -1,18 +1,28 @@
 # Walk Alarm (iOS)
 
-A wake-up alarm with **no snooze**. To turn it off you have to get up and walk a set distance with the phone, measured by GPS along the path you walk. When you've walked far enough, the app shows **"Good Morning :)"**.
+A wake-up alarm with **no snooze**. To turn it off you have to get up and either walk a set distance with the phone (measured by GPS along the path you walk) or scan a QR code you've put somewhere away from bed. You choose which for each alarm. When you've walked far enough, the app shows **"Good Morning :)"**.
 
 Code: `iosApp/WalkAlarm/`. The original Alarmee library demo is still in the app, under **Library demo** (top right).
 
 ## Alarms
 
-- Add as many alarms as you like with **+**. Each has its own time, days, walking distance and label.
+- Add as many alarms as you like with **+**. Each has its own time, days, label and way to turn it off: **Walking** (with a distance) or **Scan QR code**.
 - **Days:** tap the day circles, or use **Every day**, **Weekdays**, **Weekends** or **Once**. A one-time alarm turns itself off after it rings.
 - Tap an alarm to edit it, swipe left to delete it, and use the switch to turn it on or off.
 
-## It never stops until you walk
+## Scan QR code (instead of walking)
 
-Once an alarm rings, nothing but walking the distance turns it off:
+1. On the alarm list, open **Your QR code**, tap **Print or save**, and print it (or save the image and print it elsewhere).
+2. Stick it somewhere away from bed, e.g. on the fridge downstairs.
+3. Edit an alarm, set **Turn off by** to **Scan QR code**, and save.
+
+When that alarm rings, tap **Scan code**. The app opens the camera, and only scanning that exact code turns the alarm off. Any other QR code is rejected. While you head to it, the alarm goes quiet when you're moving and rings again when you stop. If you haven't scanned within 2 minutes, it rings nonstop until you do.
+
+GPS isn't used, so this works anywhere indoors. Keep a spare copy outside the bedroom (e.g. emailed to yourself): if the code is lost while an alarm is ringing, nothing else turns that alarm off. **Make a new code** stops the old printout from working.
+
+## It never stops until you're up
+
+Once an alarm rings, nothing but walking the distance or scanning the code turns it off:
 
 - **Stop** on the alarm only silences it for 15 seconds.
 - **A safety net of system alarms is booked in advance**, starting right after the next alarm: every 3 minutes for the first hour, then every 10 minutes for 4 more hours. These ring even if the app is force-quit, killed or crashed. Every time the alarm rings or you press Stop, the app pushes the net forward again, so it always reaches hours past the last ring.
@@ -55,7 +65,7 @@ In Xcode:
 2. Change the **Bundle Identifier** to something unique, e.g. `com.yourname.walkalarm`. Do the same for the **AlarmeeNotificationService** target, keeping it as `<your app id>.AlarmeeNotificationService`.
 3. **Free Apple ID (no paid developer account):** remove the **Push Notifications** capability from the iosApp target. Free accounts can't sign it, and the walk alarm doesn't need it.
 4. Plug in the iPhone, select it as the run destination, and press **Run**. The first time, approve the developer profile on the phone: Settings > General > VPN & Device Management.
-5. In the app: tap **Turn alarm on**, then allow **Alarms**. When the walk screen first opens, allow **Location** and make sure **Precise** is on.
+5. In the app, add an alarm with **+** and allow **Alarms**. The first time an alarm rings, allow **Location** (and make sure **Precise** is on) for walking alarms, or **Camera** for scan alarms.
 
 ## Limits
 
