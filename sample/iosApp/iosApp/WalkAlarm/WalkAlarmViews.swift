@@ -48,7 +48,7 @@ struct WalkAlarmSetupView: View {
                 } header: {
                     Text("To turn it off")
                 } footer: {
-                    Text("There's no snooze. When the alarm rings, tap Start walking and walk at least this far with your phone (measured by GPS along the path you walk). Tapping Stop only silences it for \(Int(WalkAlarmController.ringAgainDelay)) seconds.")
+                    Text("There's no snooze. When the alarm rings, tap Start walking and walk at least this far with your phone (measured by GPS along the path you walk). While you walk it stays quiet as long as you keep moving. Tapping Stop only silences it for \(Int(WalkAlarmController.ringAgainDelay)) seconds.")
                 }
 
                 Section {
@@ -129,6 +129,7 @@ struct WalkAlarmSetupView: View {
 struct WalkView: View {
     @ObservedObject var controller: WalkAlarmController
     @StateObject private var tracker = WalkTracker()
+    @StateObject private var ringer = WalkAlarmRinger()
     @State private var lastExtendedAtMeters: Double = 0
     @State private var cameraPosition: MapCameraPosition = .userLocation(fallback: .automatic)
 
@@ -156,8 +157,7 @@ struct WalkView: View {
             .frame(maxHeight: .infinity)
 
             VStack(spacing: 16) {
-                Text("Get up and walk")
-                    .font(.largeTitle.bold())
+                ringerBanner
 
                 ProgressView(value: min(tracker.metersWalked / required, 1))
                     .tint(.orange)
@@ -180,7 +180,7 @@ struct WalkView: View {
                     .buttonStyle(.borderedProminent)
                 }
 
-                Text("If you stop before you're done, the alarm rings again.")
+                Text("The alarm goes quiet while you're moving. It rings again if you stop, or if you haven't gained any distance for \(Int(WalkAlarmRinger.progressGrace)) seconds.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -191,13 +191,16 @@ struct WalkView: View {
             UIApplication.shared.isIdleTimerDisabled = true // Keep the screen on while walking.
             lastExtendedAtMeters = 0
             tracker.start(requiredMeters: required)
+            ringer.start()
             Task { await controller.walkScreenOpened() }
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             tracker.stop()
+            ringer.stop()
         }
         .onChange(of: tracker.metersWalked) { _, meters in
+            ringer.noteProgress()
             if meters - lastExtendedAtMeters >= WalkAlarmController.backupExtendStepMeters {
                 lastExtendedAtMeters = meters
                 Task { await controller.walkProgressed() }
@@ -205,9 +208,36 @@ struct WalkView: View {
         }
         .onChange(of: tracker.status) { _, status in
             if status == .done {
+                ringer.stop()
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
                 controller.completeWalk()
             }
         }
+    }
+
+    /// Shows why the alarm is ringing, or that it's quiet because you're moving.
+    private var ringerBanner: some View {
+        let icon: String
+        let text: String
+        let color: Color
+        switch ringer.state {
+        case .ringingNoProgress:
+            (icon, text, color) = ("bell.and.waves.left.and.right.fill", "No distance gained. Keep walking!", .red)
+        case .ringingStill:
+            (icon, text, color) = ("bell.and.waves.left.and.right.fill", "Get up and walk", .red)
+        case .quiet:
+            (icon, text, color) = ("figure.walk", "Quiet while you walk", .green)
+        case .stopped:
+            (icon, text, color) = ("figure.walk", "Get up and walk", .orange)
+        }
+        return Label(text, systemImage: icon)
+            .font(.title2.bold())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .background(color, in: RoundedRectangle(cornerRadius: 14))
+            .animation(.easeInOut, value: ringer.state)
     }
 
     /// GPS signal strength, like a cell-signal indicator.
@@ -249,27 +279,35 @@ struct WakeUpDoneView: View {
     @ObservedObject var controller: WalkAlarmController
 
     var body: some View {
-        VStack(spacing: 24) {
-            Spacer()
-            Image(systemName: "sun.max.fill")
-                .font(.system(size: 96))
-                .foregroundStyle(.yellow)
-            Text("Alarm off")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-            Text("Do not get back into bed. :)")
-                .font(.largeTitle.bold())
-                .multilineTextAlignment(.center)
-            Spacer()
-            Button {
-                controller.dismissWakeUpMessage()
-            } label: {
-                Text("OK").frame(maxWidth: .infinity)
+        ZStack {
+            LinearGradient(colors: [.orange, .yellow], startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+
+            VStack(spacing: 24) {
+                Spacer()
+                Image(systemName: "sun.max.fill")
+                    .font(.system(size: 110))
+                    .foregroundStyle(.white)
+                    .symbolEffect(.pulse)
+                Text("Good Morning :)")
+                    .font(.system(size: 44, weight: .heavy, design: .rounded))
+                    .multilineTextAlignment(.center)
+                Text("Alarm off. Do not get back into bed. :)")
+                    .font(.title3.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                Spacer()
+                Button {
+                    controller.dismissWakeUpMessage()
+                } label: {
+                    Text("I'm up").font(.headline).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .tint(.white)
+                .foregroundStyle(.orange)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .tint(.orange)
+            .foregroundStyle(.white)
+            .padding(32)
         }
-        .padding(32)
     }
 }
