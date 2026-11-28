@@ -9,13 +9,17 @@
 //    `progressGrace` seconds (e.g. shaking the phone in bed, or pacing on the spot).
 //
 //  The sound plays through silent mode and keeps going with the screen locked
-//  (the "audio" background mode).
+//  (the "audio" background mode). While ringing, it turns the volume all the way up
+//  through a hidden system volume control (MPVolumeView). Apple doesn't document that
+//  trick and may reject it in App Store review; it's fine for an app you install yourself.
 //
 
 import AVFoundation
 import AudioToolbox
 import CoreMotion
 import Foundation
+import MediaPlayer
+import UIKit
 
 final class WalkAlarmRinger: ObservableObject {
 
@@ -37,6 +41,9 @@ final class WalkAlarmRinger: ObservableObject {
     static let movementThreshold: Double = 0.08
 
     @Published private(set) var state: State = .stopped
+
+    /// Must be placed in the view hierarchy (hidden) for the volume trick to work.
+    let volumeView = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
 
     var isRinging: Bool { state == .ringingStill || state == .ringingNoProgress }
 
@@ -93,6 +100,7 @@ final class WalkAlarmRinger: ObservableObject {
         }
 
         if isRinging {
+            forceMaxVolume()
             if player?.isPlaying != true { player?.play() }
             // Vibrate every 2 seconds too, in case the volume is down.
             vibrationTick += 1
@@ -103,6 +111,13 @@ final class WalkAlarmRinger: ObservableObject {
             player?.pause()
             vibrationTick = 0
         }
+    }
+
+    private func forceMaxVolume() {
+        guard AVAudioSession.sharedInstance().outputVolume < 0.99 else { return }
+        let slider = volumeView.subviews.compactMap { $0 as? UISlider }.first
+        slider?.setValue(1, animated: false)
+        slider?.sendActions(for: .valueChanged)
     }
 
     private func setUpAudio() {

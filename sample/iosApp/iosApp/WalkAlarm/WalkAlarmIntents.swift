@@ -25,7 +25,7 @@ struct WalkAlarmStopIntent: LiveActivityIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        await WalkAlarmController.shared.alarmStopped()
+        await WalkAlarmController.shared.alarmStopped(alarmID: alarmID)
         return .result()
     }
 }
@@ -47,7 +47,7 @@ struct WalkAlarmStartWalkingIntent: LiveActivityIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        await WalkAlarmController.shared.startWalkingPressed()
+        await WalkAlarmController.shared.startWalkingPressed(alarmID: alarmID)
         return .result()
     }
 }

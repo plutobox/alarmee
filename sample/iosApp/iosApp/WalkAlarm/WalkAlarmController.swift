@@ -2,40 +2,93 @@
 //  WalkAlarmController.swift
 //  iosApp
 //
-//  Walk-to-dismiss alarm built on AlarmKit (iOS 26+).
+//  Walk-to-dismiss alarms built on AlarmKit (iOS 26+).
 //
-//  How it works:
-//  - The alarm is a real AlarmKit alarm: it breaks through silent mode and Focus and shows
+//  The alarm never stops until you've walked the distance:
+//  - Each alarm is a real AlarmKit alarm: it rings through silent mode and Focus and shows
 //    on the lock screen. There is no snooze button.
-//  - AlarmKit always shows a Stop button. Pressing it does NOT turn the alarm off: the
-//    stop intent immediately schedules the alarm to ring again a few seconds later.
-//  - The only way to end it is to walk `requiredMeters` (GPS track distance, see
-//    WalkTracker). Then every pending re-ring is cancelled and the app shows
-//    "Do not get back into bed. :)".
-//  - While you're walking, a backup alarm is kept armed a few minutes out, so stopping
-//    or going back to bed makes it ring again.
+//  - AlarmKit always shows a Stop button. Pressing it doesn't turn anything off: it rings
+//    again `ringAgainDelay` seconds later.
+//  - A safety net of extra alarms is scheduled ahead of time, after the next alarm and again
+//    after every ring: every 3 minutes for an hour, then every 10 minutes for 4 more hours.
+//    These ring even if the app never gets to run again (force-quit, killed, crashed).
+//    Each time an alarm rings or Stop is pressed, the net is moved forward again.
+//  - While the walk screen is open, the app rings by itself whenever you stop moving
+//    (WalkAlarmRinger), and keeps a backup alarm a few minutes out.
+//  - The only thing that ends all of it is walking the distance (WalkTracker). Then every
+//    re-ring is cancelled and the app shows "Good Morning :)".
 //
 
 import ActivityKit
 import AlarmKit
 import Foundation
 import SwiftUI
+import UIKit
 
 struct WalkAlarmMetadata: AlarmMetadata {}
 
-struct WalkAlarmSettings: Codable, Equatable {
-    var hour: Int
-    var minute: Int
-    var repeatsDaily: Bool
-    var requiredMeters: Double
+// MARK: - Model
 
-    static let `default` = WalkAlarmSettings(hour: 7, minute: 0, repeatsDaily: true, requiredMeters: 50)
+struct WalkAlarm: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var hour = 7
+    var minute = 0
+    /// Days it rings on, as Calendar weekdays (1 = Sunday … 7 = Saturday). Empty = rings once.
+    var weekdays: Set<Int> = Set(1...7)
+    var requiredMeters: Double = 50
+    var label = ""
+    var isEnabled = true
+    /// The AlarmKit alarm currently scheduled for this alarm, if any.
+    var alarmKitID: UUID?
+
+    static let everyDay: Set<Int> = Set(1...7)
+    static let weekdaysOnly: Set<Int> = Set(2...6)
+    static let weekendsOnly: Set<Int> = [1, 7]
+
+    var timeText: String {
+        let date = Calendar.current.date(from: DateComponents(hour: hour, minute: minute)) ?? Date()
+        return date.formatted(date: .omitted, time: .shortened)
+    }
+
+    var repeatText: String {
+        if weekdays.isEmpty { return "Once" }
+        if weekdays == Self.everyDay { return "Every day" }
+        if weekdays == Self.weekdaysOnly { return "Weekdays" }
+        if weekdays == Self.weekendsOnly { return "Weekends" }
+        let symbols = Calendar.current.shortWeekdaySymbols
+        return Self.orderedWeekdays.filter { weekdays.contains($0) }.map { symbols[$0 - 1] }.joined(separator: ", ")
+    }
+
+    /// Weekdays in the order of the user's locale (e.g. Monday first).
+    static var orderedWeekdays: [Int] {
+        let first = Calendar.current.firstWeekday
+        return (0..<7).map { (first - 1 + $0) % 7 + 1 }
+    }
+
+    func nextOccurrence(after date: Date) -> Date? {
+        let calendar = Calendar.current
+        if weekdays.isEmpty {
+            return calendar.nextDate(after: date, matching: DateComponents(hour: hour, minute: minute, second: 0), matchingPolicy: .nextTime)
+        }
+        return weekdays.compactMap { weekday in
+            calendar.nextDate(after: date, matching: DateComponents(hour: hour, minute: minute, second: 0, weekday: weekday), matchingPolicy: .nextTime)
+        }.min()
+    }
 }
 
-struct ScheduledWalkAlarm: Codable, Equatable {
-    let id: UUID
-    let settings: WalkAlarmSettings
+/// Which AlarmKit alarms the app has scheduled, besides each alarm's main one.
+private struct Bookkeeping: Codable {
+    /// Quick re-rings (after Stop) and the walk backup alarm.
+    var nagIDs: Set<UUID> = []
+    var backupID: UUID?
+    /// The safety net and the time it starts from.
+    var netIDs: Set<UUID> = []
+    var netStart: Date?
+    /// Required walking distance for every AlarmKit alarm we scheduled.
+    var meters: [UUID: Double] = [:]
 }
+
+// MARK: - Controller
 
 @MainActor
 final class WalkAlarmController: ObservableObject {
@@ -48,15 +101,15 @@ final class WalkAlarmController: ObservableObject {
     static let backupDelay: TimeInterval = 3 * 60
     /// Every this many meters of progress, the backup alarm is pushed back.
     static let backupExtendStepMeters: Double = 10
+    /// The safety net: every 3 minutes for the first hour, then every 10 minutes for 4 more hours.
+    static let safetyNetOffsets: [TimeInterval] =
+        (1...20).map { Double($0) * 3 * 60 } + (1...24).map { 3600 + Double($0) * 10 * 60 }
+    /// While a walk is pending, the safety net is moved forward at most this often.
+    static let safetyNetRefreshInterval: TimeInterval = 10 * 60
+    static let defaultMeters: Double = 50
 
-    /// What the user is editing on the setup screen.
-    @Published var draft: WalkAlarmSettings {
-        didSet { Self.save(draft, key: Keys.draft) }
-    }
-
-    /// What is actually scheduled with AlarmKit (nil = alarm off).
-    @Published private(set) var scheduled: ScheduledWalkAlarm? {
-        didSet { Self.save(scheduled, key: Keys.scheduled) }
+    @Published private(set) var alarms: [WalkAlarm] {
+        didSet { Self.save(alarms, key: Keys.alarms) }
     }
 
     /// True from the moment an alarm rings until the walk is completed.
@@ -64,109 +117,147 @@ final class WalkAlarmController: ObservableObject {
         didSet { Self.defaults.set(walkPending, forKey: Keys.walkPending) }
     }
 
+    /// The distance the pending walk requires.
+    @Published private(set) var requiredMeters: Double {
+        didSet { Self.defaults.set(requiredMeters, forKey: Keys.requiredMeters) }
+    }
+
     @Published var showWakeUpMessage = false
     @Published var errorMessage: String?
 
-    var requiredMeters: Double { scheduled?.settings.requiredMeters ?? draft.requiredMeters }
-    var hasUnsavedChanges: Bool { scheduled?.settings != draft }
+    /// Set by the walk screen. While it's open in the foreground, the app rings by itself.
+    var isWalkScreenVisible = false
 
     private let manager = AlarmManager.shared
-    private var backupAlarmID: UUID? {
-        get { Self.defaults.string(forKey: Keys.backupAlarmID).flatMap(UUID.init(uuidString:)) }
-        set { Self.defaults.set(newValue?.uuidString, forKey: Keys.backupAlarmID) }
+    private var book: Bookkeeping {
+        didSet { Self.save(book, key: Keys.bookkeeping) }
     }
-    /// Stops and "alerting" updates caused by our own cleanup are ignored until this time.
+    /// Stops and "alerting" updates caused by our own cancel/stop calls are ignored until then.
     private var ignoreOwnChangesUntil: Date?
     private var isArmingBackup = false
+    /// Safety-net changes run one after another, never interleaved.
+    private var netQueue: Task<Void, Never>?
     private var updatesTask: Task<Void, Never>?
 
     private init() {
-        draft = Self.load(WalkAlarmSettings.self, key: Keys.draft) ?? .default
-        scheduled = Self.load(ScheduledWalkAlarm.self, key: Keys.scheduled)
+        alarms = Self.load([WalkAlarm].self, key: Keys.alarms) ?? []
         walkPending = Self.defaults.bool(forKey: Keys.walkPending)
+        let storedMeters = Self.defaults.double(forKey: Keys.requiredMeters)
+        requiredMeters = storedMeters > 0 ? storedMeters : Self.defaultMeters
+        book = Self.load(Bookkeeping.self, key: Keys.bookkeeping) ?? Bookkeeping()
+
+        migrateSingleAlarmIfNeeded()
 
         updatesTask = Task {
             for await alarms in AlarmManager.shared.alarmUpdates {
-                self.handle(alarms: alarms)
+                self.handle(alarmKitAlarms: alarms)
             }
         }
     }
 
-    // MARK: - Setup screen
+    // MARK: - Alarm list
 
-    func saveAlarm() async {
+    func save(_ alarm: WalkAlarm) async {
         errorMessage = nil
-        guard await ensureAuthorized() else { return }
+        var alarm = alarm
 
-        if let old = scheduled {
-            try? manager.cancel(id: old.id)
-            scheduled = nil
+        if alarm.isEnabled {
+            guard await ensureAuthorized() else { return }
         }
 
-        let settings = draft
-        let id = UUID()
-        let recurrence: Alarm.Schedule.Relative.Recurrence = settings.repeatsDaily
-            ? .weekly([.sunday, .monday, .tuesday, .wednesday, .thursday, .friday, .saturday])
-            : .never
-        let schedule = Alarm.Schedule.relative(
-            Alarm.Schedule.Relative(
-                time: Alarm.Schedule.Relative.Time(hour: settings.hour, minute: settings.minute),
-                repeats: recurrence
-            )
-        )
-
-        do {
-            _ = try await manager.schedule(id: id, configuration: configuration(alarmID: id, schedule: schedule, meters: settings.requiredMeters))
-            scheduled = ScheduledWalkAlarm(id: id, settings: settings)
-        } catch {
-            errorMessage = "Couldn't schedule the alarm: \(error.localizedDescription)"
+        if let old = alarm.alarmKitID {
+            cancelQuietly(old)
+            book.meters[old] = nil
+            alarm.alarmKitID = nil
         }
+
+        if alarm.isEnabled {
+            let id = UUID()
+            do {
+                try await schedule(id: id, schedule: mainSchedule(for: alarm), meters: alarm.requiredMeters)
+                alarm.alarmKitID = id
+            } catch {
+                alarm.isEnabled = false
+                errorMessage = "Couldn't schedule the alarm: \(error.localizedDescription)"
+            }
+        }
+
+        if let index = alarms.firstIndex(where: { $0.id == alarm.id }) {
+            alarms[index] = alarm
+        } else {
+            alarms.append(alarm)
+        }
+        alarms.sort { ($0.hour, $0.minute) < ($1.hour, $1.minute) }
+
+        await updateSafetyNetForNextAlarm()
     }
 
-    func turnOff() {
-        if let old = scheduled {
-            try? manager.cancel(id: old.id)
+    func setEnabled(_ alarm: WalkAlarm, _ isEnabled: Bool) async {
+        var alarm = alarm
+        alarm.isEnabled = isEnabled
+        await save(alarm)
+    }
+
+    func delete(_ alarm: WalkAlarm) async {
+        if let old = alarm.alarmKitID {
+            cancelQuietly(old)
+            book.meters[old] = nil
         }
-        scheduled = nil
+        alarms.removeAll { $0.id == alarm.id }
+        await updateSafetyNetForNextAlarm()
     }
 
     func scheduleTestAlarm() async {
         errorMessage = nil
         guard await ensureAuthorized() else { return }
-        await scheduleOneShot(after: 10)
+        let meters = alarms.first(where: \.isEnabled)?.requiredMeters ?? Self.defaultMeters
+        let ringAt = Date().addingTimeInterval(10)
+        if let id = await scheduleOneShot(at: ringAt, meters: meters) {
+            book.nagIDs.insert(id)
+            // The test gets the full safety net too, so it never stops either.
+            await serializedNet { await self.rebuildSafetyNet(from: ringAt, meters: meters) }
+        }
     }
 
     func refresh() {
-        if let alarms = try? manager.alarms {
-            handle(alarms: alarms)
+        if let current = try? manager.alarms {
+            handle(alarmKitAlarms: current)
+            disableFinishedOneOffAlarms(current)
         }
+        Task { await updateSafetyNetForNextAlarm() }
     }
 
     // MARK: - Alarm buttons (called from the App Intents)
 
     /// The Stop button on the ringing alarm. It never ends the alarm: it rings again shortly.
-    func alarmStopped() async {
-        if isIgnoringOwnChanges {
-            return // Caused by our own cancel/stop, not by the user pressing Stop.
+    func alarmStopped(alarmID: String) async {
+        guard !isIgnoringOwnChanges else { return } // Caused by our own cancel/stop.
+        markWalkPending(meters: meters(forAlarmID: alarmID))
+        if let id = await scheduleOneShot(at: Date().addingTimeInterval(Self.ringAgainDelay), meters: requiredMeters) {
+            book.nagIDs.insert(id)
         }
-        walkPending = true
-        showWakeUpMessage = false
-        await scheduleOneShot(after: Self.ringAgainDelay)
+        await serializedNet { await self.moveSafetyNetForwardWhilePending() }
     }
 
     /// The "Start walking" button on the ringing alarm. Opens the app on the walk screen.
-    func startWalkingPressed() async {
-        walkPending = true
-        showWakeUpMessage = false
+    func startWalkingPressed(alarmID: String) async {
+        markWalkPending(meters: meters(forAlarmID: alarmID))
         await walkScreenOpened()
     }
 
     // MARK: - Walk screen
 
-    /// Replaces any pending quick re-rings with a single backup alarm a few minutes out.
+    /// Replaces pending quick re-rings with one backup alarm a few minutes out.
+    /// The safety net stays in place.
     func walkScreenOpened() async {
-        cancelExtraAlarms(stopAlerting: false)
+        for id in book.nagIDs {
+            cancelQuietly(id)
+            book.meters[id] = nil
+        }
+        book.nagIDs = []
+        book.backupID = nil
         await armBackupAlarm()
+        await serializedNet { await self.moveSafetyNetForwardWhilePending() }
     }
 
     /// Called as the user makes progress, to push the backup alarm back.
@@ -179,62 +270,198 @@ final class WalkAlarmController: ObservableObject {
         guard walkPending else { return }
         ignoreOwnChangesUntil = Date().addingTimeInterval(10)
         walkPending = false
-        backupAlarmID = nil
-        cancelExtraAlarms(stopAlerting: true)
+
+        // Cancel everything except each alarm's own main alarm (needed for its next ring).
+        let mainIDs = Set(alarms.compactMap(\.alarmKitID))
+        if let current = try? manager.alarms {
+            for alarm in current {
+                if mainIDs.contains(alarm.id) {
+                    if alarm.state == .alerting { try? manager.stop(id: alarm.id) }
+                } else {
+                    try? manager.cancel(id: alarm.id)
+                    book.meters[alarm.id] = nil
+                }
+            }
+            disableFinishedOneOffAlarms(current)
+        }
+        book.nagIDs = []
+        book.backupID = nil
+        book.netIDs = []
+        book.netStart = nil
         showWakeUpMessage = true
+
+        Task { await updateSafetyNetForNextAlarm() }
     }
 
     func dismissWakeUpMessage() {
         showWakeUpMessage = false
     }
 
+    // MARK: - Safety net
+
+    /// When no walk is pending, keeps the safety net right behind the soonest upcoming alarm.
+    private func updateSafetyNetForNextAlarm() async {
+        await serializedNet {
+            // While a walk is pending, or a test alarm is about to ring, the net stays where it is.
+            guard !self.walkPending, self.book.nagIDs.isEmpty else { return }
+            let now = Date()
+            let upcoming = self.alarms
+                .filter(\.isEnabled)
+                .compactMap { alarm in alarm.nextOccurrence(after: now).map { (alarm, $0) } }
+                .min { $0.1 < $1.1 }
+
+            guard let upcoming else {
+                self.cancelSafetyNet()
+                return
+            }
+            let (alarm, ringsAt) = upcoming
+            if self.book.netStart == ringsAt, !self.book.netIDs.isEmpty { return } // Already in place.
+            await self.rebuildSafetyNet(from: ringsAt, meters: alarm.requiredMeters)
+        }
+    }
+
+    /// While a walk is pending, keeps the safety net covering the next 5 hours from now.
+    private func moveSafetyNetForwardWhilePending() async {
+        guard walkPending else { return }
+        let now = Date()
+        if let start = book.netStart, start <= now, now.timeIntervalSince(start) < Self.safetyNetRefreshInterval, !book.netIDs.isEmpty {
+            return // Recent enough.
+        }
+        await rebuildSafetyNet(from: now, meters: requiredMeters)
+    }
+
+    private func rebuildSafetyNet(from start: Date, meters: Double) async {
+        cancelSafetyNet()
+        book.netStart = start
+        for offset in Self.safetyNetOffsets {
+            guard let id = await scheduleOneShot(at: start.addingTimeInterval(offset), meters: meters, reportErrors: false) else {
+                break // E.g. a system limit on alarms: keep what we have.
+            }
+            book.netIDs.insert(id)
+        }
+    }
+
+    private func cancelSafetyNet() {
+        for id in book.netIDs {
+            cancelQuietly(id)
+            book.meters[id] = nil
+        }
+        book.netIDs = []
+        book.netStart = nil
+    }
+
+    private func serializedNet(_ operation: @escaping @MainActor () async -> Void) async {
+        let previous = netQueue
+        let task = Task { @MainActor in
+            await previous?.value
+            await operation()
+        }
+        netQueue = task
+        await task.value
+    }
+
     // MARK: - Private
+
+    private func markWalkPending(meters: Double) {
+        requiredMeters = walkPending ? max(requiredMeters, meters) : meters
+        walkPending = true
+        showWakeUpMessage = false
+    }
+
+    private func meters(forAlarmID alarmID: String) -> Double {
+        UUID(uuidString: alarmID).flatMap { book.meters[$0] } ?? (walkPending ? requiredMeters : Self.defaultMeters)
+    }
 
     private func armBackupAlarm() async {
         guard walkPending else { return }
         isArmingBackup = true
         defer { isArmingBackup = false }
 
-        if let old = backupAlarmID {
+        if let old = book.backupID {
             cancelQuietly(old)
-            backupAlarmID = nil
+            book.nagIDs.remove(old)
+            book.meters[old] = nil
+            book.backupID = nil
         }
-        let id = await scheduleOneShot(after: Self.backupDelay)
+        guard let id = await scheduleOneShot(at: Date().addingTimeInterval(Self.backupDelay), meters: requiredMeters) else { return }
 
         if walkPending {
-            backupAlarmID = id
-        } else if let id {
-            // The walk was completed while we were scheduling: don't leave it behind.
-            cancelQuietly(id)
+            book.backupID = id
+            book.nagIDs.insert(id)
+        } else {
+            cancelQuietly(id) // The walk was completed while we were scheduling.
         }
     }
 
-    @discardableResult
-    private func scheduleOneShot(after seconds: TimeInterval) async -> UUID? {
+    private func schedule(id: UUID, schedule: Alarm.Schedule, meters: Double) async throws {
+        _ = try await manager.schedule(id: id, configuration: configuration(alarmID: id, schedule: schedule, meters: meters))
+        book.meters[id] = meters
+    }
+
+    private func scheduleOneShot(at date: Date, meters: Double, reportErrors: Bool = true) async -> UUID? {
         let id = UUID()
         do {
-            _ = try await manager.schedule(
-                id: id,
-                configuration: configuration(alarmID: id, schedule: .fixed(Date().addingTimeInterval(seconds)), meters: requiredMeters)
-            )
+            try await schedule(id: id, schedule: .fixed(date), meters: meters)
             return id
         } catch {
-            errorMessage = "Couldn't schedule the alarm: \(error.localizedDescription)"
+            if reportErrors {
+                errorMessage = "Couldn't schedule the alarm: \(error.localizedDescription)"
+            }
             return nil
         }
     }
 
-    /// Cancels every alarm except the main (daily) one.
-    private func cancelExtraAlarms(stopAlerting: Bool) {
-        guard let alarms = try? manager.alarms else { return }
-        for alarm in alarms {
-            if alarm.id == scheduled?.id {
-                if stopAlerting, alarm.state == .alerting {
-                    extendIgnoreWindow()
-                    try? manager.stop(id: alarm.id)
-                }
-            } else {
-                cancelQuietly(alarm.id)
+    private func mainSchedule(for alarm: WalkAlarm) -> Alarm.Schedule {
+        let days: [Locale.Weekday] = WalkAlarm.orderedWeekdays.filter { alarm.weekdays.contains($0) }.compactMap(Self.localeWeekday)
+        let recurrence: Alarm.Schedule.Relative.Recurrence = days.isEmpty ? .never : .weekly(days)
+        return .relative(
+            Alarm.Schedule.Relative(
+                time: Alarm.Schedule.Relative.Time(hour: alarm.hour, minute: alarm.minute),
+                repeats: recurrence
+            )
+        )
+    }
+
+    private static func localeWeekday(_ weekday: Int) -> Locale.Weekday? {
+        switch weekday {
+        case 1: return .sunday
+        case 2: return .monday
+        case 3: return .tuesday
+        case 4: return .wednesday
+        case 5: return .thursday
+        case 6: return .friday
+        case 7: return .saturday
+        default: return nil
+        }
+    }
+
+    private func handle(alarmKitAlarms: [Alarm]) {
+        guard !isIgnoringOwnChanges else { return }
+        let alerting = alarmKitAlarms.filter { $0.state == .alerting }
+        guard !alerting.isEmpty else { return }
+
+        markWalkPending(meters: alerting.compactMap { book.meters[$0.id] }.max() ?? requiredMeters)
+
+        // On the open walk screen the app rings by itself (quiet only while you move),
+        // so the system alarm doesn't need to cover the screen.
+        if isWalkScreenVisible, UIApplication.shared.applicationState == .active {
+            for alarm in alerting {
+                extendIgnoreWindow()
+                try? manager.stop(id: alarm.id)
+            }
+        }
+
+        Task { await serializedNet { await self.moveSafetyNetForwardWhilePending() } }
+    }
+
+    /// A one-off alarm disappears from AlarmKit once it has rung: show it as off.
+    private func disableFinishedOneOffAlarms(_ current: [Alarm]) {
+        let liveIDs = Set(current.map(\.id))
+        for index in alarms.indices where alarms[index].weekdays.isEmpty && alarms[index].isEnabled {
+            if let id = alarms[index].alarmKitID, !liveIDs.contains(id) {
+                alarms[index].isEnabled = false
+                alarms[index].alarmKitID = nil
+                book.meters[id] = nil
             }
         }
     }
@@ -253,17 +480,6 @@ final class WalkAlarmController: ObservableObject {
     private var isIgnoringOwnChanges: Bool {
         guard let until = ignoreOwnChangesUntil else { return false }
         return Date() < until
-    }
-
-    private func handle(alarms: [Alarm]) {
-        if !isIgnoringOwnChanges, alarms.contains(where: { $0.state == .alerting }) {
-            walkPending = true
-            showWakeUpMessage = false
-        }
-        // A one-off alarm disappears from AlarmKit once it has rung.
-        if let current = scheduled, !current.settings.repeatsDaily, !alarms.contains(where: { $0.id == current.id }) {
-            scheduled = nil
-        }
     }
 
     private func ensureAuthorized() async -> Bool {
@@ -315,10 +531,33 @@ final class WalkAlarmController: ObservableObject {
     // MARK: - Persistence
 
     private enum Keys {
-        static let draft = "walkAlarm.draft"
-        static let scheduled = "walkAlarm.scheduled"
+        static let alarms = "walkAlarm.alarms"
         static let walkPending = "walkAlarm.walkPending"
-        static let backupAlarmID = "walkAlarm.backupAlarmID"
+        static let requiredMeters = "walkAlarm.requiredMeters"
+        static let bookkeeping = "walkAlarm.bookkeeping"
+        // From the single-alarm version.
+        static let legacyScheduled = "walkAlarm.scheduled"
+    }
+
+    private struct LegacyScheduled: Codable {
+        struct Settings: Codable { var hour: Int; var minute: Int; var repeatsDaily: Bool; var requiredMeters: Double }
+        let id: UUID
+        let settings: Settings
+    }
+
+    /// Keeps the alarm set up with the earlier single-alarm version.
+    private func migrateSingleAlarmIfNeeded() {
+        guard let legacy = Self.load(LegacyScheduled.self, key: Keys.legacyScheduled) else { return }
+        Self.defaults.removeObject(forKey: Keys.legacyScheduled)
+        guard alarms.isEmpty else { return }
+        alarms = [WalkAlarm(
+            hour: legacy.settings.hour,
+            minute: legacy.settings.minute,
+            weekdays: legacy.settings.repeatsDaily ? WalkAlarm.everyDay : [],
+            requiredMeters: legacy.settings.requiredMeters,
+            alarmKitID: legacy.id
+        )]
+        book.meters[legacy.id] = legacy.settings.requiredMeters
     }
 
     private static let defaults = UserDefaults.standard

@@ -4,6 +4,22 @@ A wake-up alarm with **no snooze**. To turn it off you have to get up and walk a
 
 Code: `iosApp/WalkAlarm/`. The original Alarmee library demo is still in the app, under **Library demo** (top right).
 
+## Alarms
+
+- Add as many alarms as you like with **+**. Each has its own time, days, walking distance and label.
+- **Days:** tap the day circles, or use **Every day**, **Weekdays**, **Weekends** or **Once**. A one-time alarm turns itself off after it rings.
+- Tap an alarm to edit it, swipe left to delete it, and use the switch to turn it on or off.
+
+## It never stops until you walk
+
+Once an alarm rings, nothing but walking the distance turns it off:
+
+- **Stop** on the alarm only silences it for 15 seconds.
+- **A safety net of system alarms is booked in advance**, starting right after the next alarm: every 3 minutes for the first hour, then every 10 minutes for 4 more hours. These ring even if the app is force-quit, killed or crashed. Every time the alarm rings or you press Stop, the app pushes the net forward again, so it always reaches hours past the last ring.
+- **On the walk screen** the app rings by itself whenever you stop moving, and turns the volume all the way up while ringing. iOS doesn't let apps do this officially: it uses a hidden volume control, which is fine for an app you install yourself but could be rejected on the App Store. It also vibrates.
+
+The only ways to end it without walking are things no app can block: powering off the phone, deleting the app, or turning off its Alarms permission in Settings.
+
 ## How it behaves
 
 | You do this | What happens |
@@ -17,7 +33,7 @@ Code: `iosApp/WalkAlarm/`. The original Alarmee library demo is still in the app
 | Close the app or it gets killed | A backup system alarm rings 3 minutes after the last 10 m of progress. |
 | Walk the full distance (default 50 m) | All pending re-rings are cancelled and a full-screen **"Good Morning :)"** appears. The daily alarm stays on for tomorrow. |
 
-You can change the distance from 20 to 500 m. **Test: ring in 10 seconds** runs the whole flow end to end.
+The distance can be 20 to 500 m per alarm. **Test: ring in 10 seconds** runs the whole flow end to end, safety net included.
 
 ## Requirements
 
