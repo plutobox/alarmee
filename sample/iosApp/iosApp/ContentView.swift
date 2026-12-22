@@ -19,6 +19,7 @@ struct ComposeView: UIViewControllerRepresentable {
 
 struct ContentView: View {
     var body: some View {
-        ComposeView().ignoresSafeArea(.all)
+        // The walk-to-dismiss alarm. The original Alarmee library demo is under "Library demo".
+        WalkAlarmRootView()
     }
 }
